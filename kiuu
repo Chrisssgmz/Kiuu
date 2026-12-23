@@ -4,7 +4,7 @@
 
 set -uo pipefail
 
-readonly VERSION="1.2.0"
+readonly VERSION="1.2.1"
 readonly SCRIPT_NAME="kiuu"
 readonly DEFAULT_MAX_LOGS=15
 readonly DEFAULT_MIN_DISK_MB=2048
@@ -1303,6 +1303,27 @@ parse_args() {
 }
 
 # --- Sudo Verification ---
+is_in_container() {
+    [[ -f /run/.containerenv || -f /.dockerenv || -n "${CONTAINER_ID:-}" ]]
+}
+
+start_sudo_keepalive() {
+    # Keep the sudo timestamp alive while this script is running
+    (
+        sleep_pid=""
+        trap 'if [[ -n "${sleep_pid}" ]]; then kill "${sleep_pid}" 2>/dev/null || true; wait "${sleep_pid}" 2>/dev/null || true; fi; exit 0' TERM INT
+        while true; do
+            sleep 50 &
+            sleep_pid=$!
+            wait "${sleep_pid}" 2>/dev/null || true
+            sleep_pid=""
+            sudo -n true 2>/dev/null || exit 0
+            kill -0 "$$" 2>/dev/null || exit 0
+        done
+    ) >/dev/null 2>&1 9>&- &
+    SUDO_KEEPALIVE_PID=$!
+}
+
 check_sudo() {
     # Read-only mode (--check) does not require root privileges
     if [[ "${CHECK_ONLY}" == true ]]; then
@@ -1346,26 +1367,22 @@ check_sudo() {
         return 1
     fi
 
+    if sudo -n true 2>/dev/null; then
+        SUDO_READY=true
+        start_sudo_keepalive
+        return 0
+    fi
+
     log_info "Administrator privileges are required to update system packages."
     if sudo -v; then
         SUDO_READY=true
-        # Keep the sudo timestamp alive while this script is running
-        (
-            sleep_pid=""
-            trap '[[ -n "${sleep_pid}" ]] && kill "${sleep_pid}" 2>/dev/null || true; exit 0' TERM INT
-            while true; do
-                sleep 50 &
-                sleep_pid=$!
-                wait "${sleep_pid}" 2>/dev/null || true
-                sleep_pid=""
-                sudo -n true 2>/dev/null || exit 0
-                kill -0 "$$" 2>/dev/null || exit 0
-            done
-        ) >/dev/null 2>&1 9>&- &
-        SUDO_KEEPALIVE_PID=$!
+        start_sudo_keepalive
         return 0
     else
         log_err "Failed to obtain sudo privileges. Managers requiring root will fail."
+        if is_in_container; then
+            log_warn "Container environment detected: if your container user has no password, ensure a NOPASSWD rule exists in /etc/sudoers.d/, set a password via 'distrobox enter --root' + 'passwd', or run kiuu as root inside the container."
+        fi
         SUDO_READY=false
         return 1
     fi
