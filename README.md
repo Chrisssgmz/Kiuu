@@ -12,7 +12,7 @@ A safe, modular, fault-tolerant Bash CLI tool to update **Ubuntu**. Compatible w
   - **Snap:** Verifies `snap` is installed, `snapd` is active (`snapd.service` or socket-activated `snapd.socket`), and snap packages exist before running `sudo snap refresh`.
   - **Optional Managers (disabled by default):**
     - **Firmware (`fwupdmgr`, alias `firmware`):** Refreshes LVFS metadata and updates device firmware (`fwupdmgr update --no-reboot-check`), detecting when a reboot is needed without false positives.
-    - **Containers (`distrobox`, `toolbox`):** Updates all Distrobox containers (`distrobox upgrade --all`) or APT-based Toolbox containers (`apt-get update` and `apt-get upgrade --with-new-pkgs`, skipping non-APT containers cleanly).
+    - **Containers (`distrobox`, `toolbox`):** Updates each Distrobox container individually (`distrobox upgrade <container>`, safely filtering container listings) or APT-based Toolbox containers (`apt-get update` and `apt-get upgrade --with-new-pkgs`, skipping non-APT containers cleanly).
     - **User Managers (`pipx`, `cargo`, `npm`, `rustup`, `brew`):** Enabled individually with `--with <manager>` or all together via `--with all`.
 - **Configuration File:** Optional `~/.config/kiuu/config` (`$XDG_CONFIG_HOME/kiuu/config`) to store default options safely without executing shell code (precedence: defaults < config file < environment variables < CLI flags).
 - **Preflight Safety Checks & Locking:**
@@ -23,7 +23,7 @@ A safe, modular, fault-tolerant Bash CLI tool to update **Ubuntu**. Compatible w
 - **Desktop Notifications & Interactive Reboot:** Optional desktop summary via `notify-send` (`--notify` or `KIUU_NOTIFY=1`) and optional interactive reboot prompt (`--reboot`) when a reboot is required.
 - **Fault-Tolerant:** Classifies each manager as `OK`, `SKIPPED`, or `ERROR` (with its exit code) and exits `0` when all available managers succeed.
 - **Formatted Logs & Automatic Rotation:** Saves clean, ANSI-free, structured per-run logs (`Header`, `Quick Summary`, per-manager details, and `Footer`) following the XDG specification, automatically rotating old logs.
-- **Clean Terminal UX:** Automatic ANSI colors (disabled when `NO_COLOR` is set or output is not a TTY), clean `Ctrl+C` (`INT`/`TERM`) handling, and a final summary table showing status, per-manager & total change counts (`CHANGES`), and total elapsed time.
+- **Clean Terminal UX:** Automatic ANSI colors (disabled when `NO_COLOR` is set or output is not a TTY), clean signal handling (`HUP`/`INT`/`TERM`), and a final summary table showing status, per-manager & total change counts (`CHANGES`), and total elapsed time.
 
 ## Installation
 

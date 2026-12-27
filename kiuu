@@ -4,7 +4,7 @@
 
 set -uo pipefail
 
-readonly VERSION="1.2.1"
+readonly VERSION="1.2.3"
 readonly SCRIPT_NAME="kiuu"
 readonly DEFAULT_MAX_LOGS=15
 readonly DEFAULT_MIN_DISK_MB=2048
@@ -217,13 +217,17 @@ cleanup() {
 handle_signal() {
     local sig="$1"
     INTERRUPTED=true
-    printf '\n' >&2
-    log_warn "Execution interrupted by signal (${sig}). Exiting cleanly..."
-    cleanup
-    if [[ "${sig}" == "INT" ]]; then
-        exit 130
+    if [[ "${sig}" != "HUP" ]]; then
+        printf '\n' >&2 2>/dev/null || true
+        log_warn "Execution interrupted by signal (${sig}). Exiting cleanly..." 2>/dev/null || true
     fi
-    exit 143
+    cleanup
+    case "${sig}" in
+        HUP)  exit 129 ;;
+        INT)  exit 130 ;;
+        TERM) exit 143 ;;
+        *)    exit 1 ;;
+    esac
 }
 
 # --- Utilities ---
@@ -521,7 +525,7 @@ send_notification() {
         return 0
     fi
 
-    notify-send --app-name="${SCRIPT_NAME}" --urgency="${urgency}" "${title}" "${body}" 2>/dev/null || true
+    notify-send --app-name="${SCRIPT_NAME}" --urgency="${urgency}" "${title}" "${body}" 9>&- 2>/dev/null || true
 }
 
 # --- Lockfile & Preflight Checks ---
@@ -544,7 +548,8 @@ acquire_lock() {
 
     local lock_rc=0
     exec 3>&2 2>/dev/null
-    if ! exec 9>"${LOCK_FILE}"; then
+    # Open read-write without O_TRUNC so a blocked instance never wipes the active holder's PID
+    if ! exec 9<>"${LOCK_FILE}"; then
         lock_rc=1
     fi
     exec 2>&3 3>&-
@@ -555,14 +560,20 @@ acquire_lock() {
     fi
 
     if ! flock -n 9; then
+        local holder_pid=""
+        IFS= read -r holder_pid <&9 2>/dev/null || true
         exec 9>&- || true
-        log_err "Another instance of ${SCRIPT_NAME} is already running (lock: ${LOCK_FILE})."
+        if [[ "${holder_pid}" =~ ^[0-9]+$ ]]; then
+            log_err "Another instance of ${SCRIPT_NAME} is already running (PID: ${holder_pid}, lock: ${LOCK_FILE})."
+        else
+            log_err "Another instance of ${SCRIPT_NAME} is already running (lock: ${LOCK_FILE})."
+        fi
         send_notification "normal" "${SCRIPT_NAME}: Already running" "Another update instance is currently in progress."
         return 1
     fi
 
     LOCK_FD_OPEN=true
-    printf '%s\n' "$$" >&9 2>/dev/null || true
+    printf '%s\n' "$$" > "${LOCK_FILE}" 2>/dev/null || true
     return 0
 }
 
@@ -586,7 +597,7 @@ check_disk_space() {
     fi
 
     local root_avail
-    root_avail=$(df -Pm / 2>/dev/null | awk 'NR==2 {print $(NF-2)}')
+    root_avail=$(df -Pm / 9>&- 2>/dev/null | awk 'NR==2 {print $(NF-2)}' 9>&-)
     if [[ "${root_avail}" =~ ^[0-9]+$ ]]; then
         if ((root_avail < MIN_DISK_MB)); then
             log_err "Insufficient disk space on /: ${root_avail} MB free (minimum required: ${MIN_DISK_MB} MB). Use --force to override."
@@ -598,9 +609,9 @@ check_disk_space() {
     fi
 
     # Check /boot only if it is mounted separately from /
-    if command -v mountpoint >/dev/null 2>&1 && mountpoint -q /boot 2>/dev/null; then
+    if command -v mountpoint >/dev/null 2>&1 && mountpoint -q /boot 9>&- 2>/dev/null; then
         local boot_avail
-        boot_avail=$(df -Pm /boot 2>/dev/null | awk 'NR==2 {print $(NF-2)}')
+        boot_avail=$(df -Pm /boot 9>&- 2>/dev/null | awk 'NR==2 {print $(NF-2)}' 9>&-)
         if [[ "${boot_avail}" =~ ^[0-9]+$ ]]; then
             if ((boot_avail < MIN_BOOT_MB)); then
                 log_err "Insufficient disk space on /boot: ${boot_avail} MB free (minimum required: ${MIN_BOOT_MB} MB). Use --force to override."
@@ -680,14 +691,14 @@ check_battery() {
 net_probe_url() {
     local url="$1"
     local rc=0
-    curl -fsS --head --connect-timeout 3 --max-time 5 "${url}" >/dev/null 2>&1
+    curl -fsS --head --connect-timeout 3 --max-time 5 "${url}" 9>&- >/dev/null 2>&1
     rc=$?
     if ((rc == 0)); then
         return 0
     fi
     # Some servers/proxies reject HEAD (e.g., 403/405); retry with a tiny GET request
     if ((rc == 22)); then
-        curl -fsS -o /dev/null --range 0-0 --connect-timeout 3 --max-time 5 "${url}" >/dev/null 2>&1
+        curl -fsS -o /dev/null --range 0-0 --connect-timeout 3 --max-time 5 "${url}" 9>&- >/dev/null 2>&1
         return $?
     fi
     return "${rc}"
@@ -704,7 +715,7 @@ check_internet() {
                 ok_count=$((ok_count + 1))
             fi
             if ((attempt == 1)); then
-                sleep 1
+                sleep 1 9>&-
             fi
         done
 
@@ -722,8 +733,8 @@ check_internet() {
 
     if command -v ping >/dev/null 2>&1; then
         local ping_out
-        if ping_out=$(ping -c 3 -W 2 1.1.1.1 2>&1); then
-            if printf '%s\n' "${ping_out}" | grep -qE '[[:space:]]0% packet loss'; then
+        if ping_out=$(ping -c 3 -W 2 1.1.1.1 9>&- 2>&1); then
+            if printf '%s\n' "${ping_out}" | grep -qE '[[:space:]]0% packet loss' 9>&-; then
                 log_info "Internet connection OK and stable."
                 return 0
             fi
@@ -779,17 +790,17 @@ format_duration() {
 
 snap_has_packages() {
     local output
-    output=$(snap list 2>/dev/null) || return 1
+    output=$(snap list 9>&- 2>/dev/null) || return 1
     # snap list prints a header line when packages exist; verify at least 2 non-empty lines
     local lines
-    lines=$(printf '%s\n' "${output}" | awk 'NF {count++} END {print count+0}')
+    lines=$(printf '%s\n' "${output}" | awk 'NF {count++} END {print count+0}' 9>&-)
     ((lines > 1))
 }
 
 snap_service_active() {
     command -v systemctl >/dev/null 2>&1 && {
-        systemctl is-active --quiet snapd.service 2>/dev/null ||
-        systemctl is-active --quiet snapd.socket 2>/dev/null
+        systemctl is-active --quiet snapd.service 9>&- 2>/dev/null ||
+        systemctl is-active --quiet snapd.socket 9>&- 2>/dev/null
     }
 }
 
@@ -868,10 +879,10 @@ run_logged_cmd() {
     # consistently even when the user's system language is not English.
     if [[ -n "${TMP_LOG_DIR}" && -d "${TMP_LOG_DIR}" ]]; then
         local mgr_tmp="${TMP_LOG_DIR}/${mgr}.raw"
-        env -u LC_ALL LC_MESSAGES=C LANGUAGE=C "$@" 2>&1 | tee -a "${mgr_tmp}"
+        env -u LC_ALL LC_MESSAGES=C LANGUAGE=C "$@" 9>&- 2>&1 | tee -a "${mgr_tmp}" 9>&-
         return "${PIPESTATUS[0]}"
     else
-        env -u LC_ALL LC_MESSAGES=C LANGUAGE=C "$@"
+        env -u LC_ALL LC_MESSAGES=C LANGUAGE=C "$@" 9>&-
         return $?
     fi
 }
@@ -1311,7 +1322,7 @@ start_sudo_keepalive() {
     # Keep the sudo timestamp alive while this script is running
     (
         sleep_pid=""
-        trap 'if [[ -n "${sleep_pid}" ]]; then kill "${sleep_pid}" 2>/dev/null || true; wait "${sleep_pid}" 2>/dev/null || true; fi; exit 0' TERM INT
+        trap 'if [[ -n "${sleep_pid}" ]]; then kill "${sleep_pid}" 2>/dev/null || true; wait "${sleep_pid}" 2>/dev/null || true; fi; exit 0' TERM INT HUP
         while true; do
             sleep 50 &
             sleep_pid=$!
@@ -1367,14 +1378,14 @@ check_sudo() {
         return 1
     fi
 
-    if sudo -n true 2>/dev/null; then
+    if sudo -n true 9>&- >/dev/null 2>&1; then
         SUDO_READY=true
         start_sudo_keepalive
         return 0
     fi
 
     log_info "Administrator privileges are required to update system packages."
-    if sudo -v; then
+    if sudo -v 9>&-; then
         SUDO_READY=true
         start_sudo_keepalive
         return 0
@@ -1553,14 +1564,14 @@ update_flatpak() {
     fi
 
     local remotes
-    remotes=$(flatpak remotes 2>/dev/null || true)
+    remotes=$(flatpak remotes 9>&- 2>/dev/null || true)
     if [[ -z "${remotes}" ]]; then
         skip_manager "flatpak" "no remotes configured" "Flatpak has no configured remotes."
         return 0
     fi
 
     local installed
-    installed=$(flatpak list 2>/dev/null || true)
+    installed=$(flatpak list 9>&- 2>/dev/null || true)
     if [[ -z "${installed}" ]]; then
         skip_manager "flatpak" "no applications installed" "No Flatpak applications installed."
         return 0
@@ -1804,11 +1815,20 @@ update_fwupdmgr() {
 }
 
 # --- Optional Manager: Distrobox ---
-distrobox_has_containers() {
-    local output lines
-    output=$(distrobox list --no-color 2>/dev/null) || return 1
-    lines=$(printf '%s\n' "${output}" | awk 'NF {count++} END {print count+0}')
-    ((lines > 1))
+list_distrobox_containers() {
+    # Filter strictly by valid hex ID and OCI container name to avoid corrupted
+    # spillover rows emitted by distrobox-list when an image has multiline OCI labels.
+    distrobox list --no-color 9>&- 2>/dev/null | awk -F'|' '
+        NR > 1 && NF >= 4 {
+            id = $1
+            name = $2
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", id)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
+            if (id ~ /^[0-9a-fA-F]+$/ && name ~ /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/ && !seen[name]++) {
+                print name
+            }
+        }
+    ' 9>&-
 }
 
 update_distrobox() {
@@ -1824,7 +1844,13 @@ update_distrobox() {
         return 0
     fi
 
-    if ! distrobox_has_containers; then
+    local -a containers=()
+    local c
+    while IFS= read -r c; do
+        [[ -n "${c}" ]] && containers+=("${c}")
+    done < <(list_distrobox_containers)
+
+    if ((${#containers[@]} == 0)); then
         skip_manager "distrobox" "no containers found" "No Distrobox containers found."
         return 0
     fi
@@ -1834,32 +1860,38 @@ update_distrobox() {
         return 0
     fi
 
-    local rc=0
-    log_info "Running: distrobox upgrade --all"
-    run_logged_cmd "distrobox" distrobox upgrade --all
-    rc=$?
+    local rc=0 had_error=false failed_names=()
+    for c in "${containers[@]}"; do
+        log_info "Running: distrobox upgrade ${c}"
+        run_logged_cmd "distrobox" distrobox upgrade "${c}"
+        rc=$?
+        if [[ "${rc}" -ne 0 ]]; then
+            had_error=true
+            failed_names+=("${c}")
+            log_err "Distrobox container '${c}' exited with error (exit code ${rc})."
+        fi
+    done
 
-    if [[ "${rc}" -ne 0 ]]; then
+    if [[ "${had_error}" == true ]]; then
         STATUS[distrobox]="ERROR"
-        DETAIL[distrobox]="exit code ${rc}"
-        log_err "distrobox exited with error (exit code ${rc})."
+        DETAIL[distrobox]="failed: ${failed_names[*]}"
         return 0
     fi
 
     STATUS[distrobox]="OK"
-    DETAIL[distrobox]="updated"
+    DETAIL[distrobox]="updated (${#containers[@]} container(s))"
     log_ok "Distrobox containers updated successfully."
     return 0
 }
 
 # --- Optional Manager: Toolbox (APT Containers) ---
 list_toolbox_containers() {
-    toolbox list --containers 2>/dev/null | awk 'NR > 1 && NF >= 2 { print $2 }'
+    toolbox list --containers 9>&- 2>/dev/null | awk 'NR > 1 && NF >= 2 { print $2 }' 9>&-
 }
 
 toolbox_has_apt() {
     local container="$1"
-    toolbox run --container "${container}" sh -c 'command -v apt-get >/dev/null 2>&1'
+    toolbox run --container "${container}" sh -c 'command -v apt-get >/dev/null 2>&1' 9>&-
 }
 
 update_toolbox() {
@@ -2034,7 +2066,7 @@ update_cargo() {
         return 0
     fi
 
-    if ! cargo install-update --version >/dev/null 2>&1; then
+    if ! cargo install-update --version 9>&- >/dev/null 2>&1; then
         skip_manager "cargo" "cargo-update not installed" "cargo-update (cargo install-update) is not installed."
         return 0
     fi
@@ -2255,7 +2287,7 @@ handle_reboot_prompt() {
 
     if [[ "${ASSUME_YES}" == true ]]; then
         log_warn "Reboot required and --reboot -y was specified. Rebooting now..."
-        "${reboot_cmd[@]}"
+        "${reboot_cmd[@]}" 9>&-
         return $?
     fi
 
@@ -2270,7 +2302,7 @@ handle_reboot_prompt() {
     case "${reply}" in
         y|Y|yes|YES|Yes)
             log_info "Rebooting system..."
-            "${reboot_cmd[@]}"
+            "${reboot_cmd[@]}" 9>&-
             ;;
         *)
             log_info "Reboot skipped. Remember to reboot later."
@@ -2356,6 +2388,7 @@ main() {
         return $?
     fi
 
+    trap 'handle_signal HUP' HUP
     trap 'handle_signal INT' INT
     trap 'handle_signal TERM' TERM
     trap cleanup EXIT
